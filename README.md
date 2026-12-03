@@ -1,5 +1,8 @@
 # DSC PowerSeries Neo (ITv2) for Home Assistant
 
+> **Fork note:** personal fork of [LawPaul/HA_DSC_Neo_ITv2](https://github.com/LawPaul/HA_DSC_Neo_ITv2) carrying fixes not yet merged upstream:
+> - **1.0.1** Zone bypass works: the bypass write is sent inside User Bypass Programming with the stored user PIN (upstream [#7](https://github.com/LawPaul/HA_DSC_Neo_ITv2/issues/7) / [#10](https://github.com/LawPaul/HA_DSC_Neo_ITv2/pull/10)). Panel rejections (non-zero `CommandResponse`) are logged as warnings.
+
 [![CI][ci-badge]][ci]
 [![Validate][validate-badge]][validate]
 [![hacs][hacs-badge]][hacs]

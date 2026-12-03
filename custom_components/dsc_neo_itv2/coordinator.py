@@ -28,6 +28,7 @@ from .const import (
     CONN_STATE_DISCONNECTED,
     CONN_STATE_FAILED,
     CONN_STATE_HANDSHAKING,
+    CONF_USER_PIN,
     DOMAIN,
     EVENT_ARM,
     EVENT_DISARM,
@@ -350,7 +351,32 @@ class DscNeoCoordinator:
             command_sequence=0, partition=partition,
             zone_number=zone, bypass_state=1 if bypass else 0,
         )
-        await conn.send_message(msg)
+        # The panel silently ignores a bare bypass write. Send it inside User
+        # Bypass Programming entered with the stored user PIN (the same PIN
+        # used for arm/disarm), like the keypad's [*][1] + code.
+        entry = self.hass.config_entries.async_get_entry(self.entry_id)
+        pin = ((entry.data.get(CONF_USER_PIN, "") if entry else "") or "").strip()
+        if not pin:
+            _LOGGER.warning(
+                "Zone %d bypass=%s: no user PIN stored; the panel will likely ignore it",
+                zone, bypass,
+            )
+        if pin:
+            await conn.send_message(ConfigurationEnter(
+                command_sequence=0, partition=partition,
+                programming_mode=int(ProgrammingMode.UserBypassProgramming),
+                access_code=pin,
+                read_write=1,   # ReadWrite
+            ))
+            await asyncio.sleep(0.5)
+        try:
+            await conn.send_message(msg)
+            await asyncio.sleep(0.5)
+        finally:
+            if pin and conn.is_open:
+                await conn.send_message(ConfigurationExit(
+                    command_sequence=0, partition=partition,
+                ))
 
     async def async_command_output(
         self,
@@ -1329,7 +1355,8 @@ class DscNeoCoordinator:
         # Command_Response from installer-mode interactions arrives as
         # an inbound notification too: log at debug, don't spam.
         if isinstance(msg, CommandResponse):
-            _LOGGER.debug(
+            # A non-zero code is the panel rejecting a command: surface it.
+            (_LOGGER.warning if msg.response_code else _LOGGER.debug)(
                 "CommandResponse cmd_seq=%d code=%d",
                 msg.command_sequence, msg.response_code,
             )
