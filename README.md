@@ -2,6 +2,7 @@
 
 > **Fork note:** personal fork of [LawPaul/HA_DSC_Neo_ITv2](https://github.com/LawPaul/HA_DSC_Neo_ITv2) carrying fixes not yet merged upstream:
 > - **1.0.1** Zone bypass works: the bypass write is sent inside User Bypass Programming with the stored user PIN (upstream [#7](https://github.com/LawPaul/HA_DSC_Neo_ITv2/issues/7) / [#10](https://github.com/LawPaul/HA_DSC_Neo_ITv2/pull/10)). Panel rejections (non-zero `CommandResponse`) are logged as warnings.
+> - **1.0.2** Burglary alarms are reported (upstream [#9](https://github.com/LawPaul/HA_DSC_Neo_ITv2/issues/9)): this panel never sets the partition's in-alarm bit, only Alarm in memory. A fresh off -> on of Alarm in memory while connected now sets the partition to `triggered` (Alarm / Burglary alarm sensors on, `partition_alarm` event) until disarm; the first value after startup is treated as a restore. `ModuleStatus_Zone_Alarm_Status` (0x0840) payloads are logged as warnings to verify their format; the `[count][zones]` reading from #9 is applied to zone alarm flags only when the body has exactly that shape.
 
 [![CI][ci-badge]][ci]
 [![Validate][validate-badge]][validate]

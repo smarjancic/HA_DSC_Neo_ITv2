@@ -61,6 +61,7 @@ from .dsc_itv2.messages import (
     ModuleControlCommandOutput,
     ModulePartitionStatus,
     ModuleStatusSystemTroubleStatusNew,
+    ModuleStatusZoneAlarmStatus,
     ModuleZoneStatus,
     MultipleMessagePacket,
     NotificationArmDisarm,
@@ -127,7 +128,10 @@ class PartitionState:
     is_armed: bool = False
     arming_mode: int = 0
     is_ready: bool = False
-    is_in_alarm: bool = False
+    is_in_alarm: bool = False          # alarm_bit or alarm_latched
+    alarm_bit: bool = False            # ModulePartitionStatus status2 & 0x01
+    alarm_latched: bool = False        # Alarm in memory turned on while connected
+    memory_known: bool = False         # first Alarm-in-memory value seen (a restore)
     is_fire_alarm: bool = False        # inferred from active fire zones
     is_burglary_alarm: bool = False    # inferred when in alarm and not fire
     is_alarm_in_memory: bool = False
@@ -1309,8 +1313,11 @@ class DscNeoCoordinator:
             self._send_partition_signal(part.number); return
         if isinstance(msg, NotificationPartitionAlarmMemory):
             part = self._touch_partition(msg.partition)
-            part.is_alarm_in_memory = bool(msg.value)
+            self._apply_alarm_memory(part, bool(msg.value))
+            self._recompute_alarm(part)
             self._send_partition_signal(part.number); return
+        if isinstance(msg, ModuleStatusZoneAlarmStatus):
+            self._handle_zone_alarm_status(msg); return
         if isinstance(msg, NotificationArmDisarm):
             self._handle_arm_disarm(msg); return
         if isinstance(msg, NotificationExitDelay):
@@ -1521,6 +1528,10 @@ class DscNeoCoordinator:
         if msg.arm_mode == int(ArmingMode.Disarm):
             part.is_armed = False
             part.arming_mode = int(ArmingMode.Disarm)
+            # Disarming silences the alarm: drop a latched alarm (a real
+            # status bit, if the panel sets one, still wins).
+            part.alarm_latched = False
+            self._recompute_alarm(part)
             self._fire_event(EVENT_DISARM, {
                 "partition": msg.partition,
                 "user_id": msg.user_id,
@@ -1582,7 +1593,6 @@ class DscNeoCoordinator:
         s1 = msg.partition_status[0] if msg.partition_status else 0
         s2 = msg.partition_status[1] if len(msg.partition_status) > 1 else 0
         s3 = msg.partition_status[2] if len(msg.partition_status) > 2 else 0
-        old_in_alarm = part.is_in_alarm
         old_fire_pre_alert = part.is_fire_pre_alert
         part.raw_status1 = s1
         part.raw_status2 = s2
@@ -1616,21 +1626,56 @@ class DscNeoCoordinator:
         part.is_quick_exit  = bool(s1 & 0x80)
 
         # Status2 - pure flag byte (NeoHub PartitionStatus2)
-        part.is_in_alarm           = bool(s2 & 0x01)
+        part.alarm_bit             = bool(s2 & 0x01)
         part.is_trouble            = bool(s2 & 0x02)
         part.is_bypassed           = bool(s2 & 0x04)
         part.is_programming_mode   = bool(s2 & 0x08)
-        part.is_alarm_in_memory    = bool(s2 & 0x10)
+        self._apply_alarm_memory(part, bool(s2 & 0x10))
         part.is_door_chime_enabled = bool(s2 & 0x20)
         part.is_audible_bell       = bool(s2 & 0x40)
 
         # Status3 - fire pre-alert window (verify time before full alarm)
         part.is_fire_pre_alert = bool(s3 & 0x01)
 
-        # Fire vs burglary inference: if any fire zone in this
-        # partition currently has its alarm bit set, this is a fire
-        # alarm; otherwise treat as burglary. Best-effort - the
-        # ModulePartitionStatus byte doesn't distinguish.
+        self._recompute_alarm(part)
+        if part.is_fire_pre_alert != old_fire_pre_alert:
+            self._fire_event(EVENT_FIRE_PRE_ALERT, {
+                "partition": msg.partition,
+                "active": part.is_fire_pre_alert,
+            })
+        self._send_partition_signal(part.number)
+
+    @callback
+    def _apply_alarm_memory(self, part: PartitionState, value: bool) -> None:
+        """Track Alarm in memory; its fresh off -> on is a new alarm.
+
+        Some Neo panels never set the in-alarm bit of ModulePartitionStatus
+        (status2 & 0x01): during a real burglary alarm (instant zone, armed
+        Night) only Alarm in memory turned on, so HA never showed the alarm
+        (upstream #9). A rising edge while connected is latched as an alarm
+        until disarm, or until the memory clears (arming clears it). The
+        first value after startup is a restore of an earlier alarm, not a
+        new one.
+        """
+        rising = part.memory_known and value and not part.is_alarm_in_memory
+        part.is_alarm_in_memory = value
+        part.memory_known = True
+        if rising and not part.alarm_latched:
+            part.alarm_latched = True
+            _LOGGER.warning(
+                "Partition %d: alarm (Alarm in memory turned on)", part.number,
+            )
+        elif not value:
+            part.alarm_latched = False
+
+    @callback
+    def _recompute_alarm(self, part: PartitionState) -> None:
+        """Derive is_in_alarm and fire/burglary; fire EVENT_PARTITION_ALARM on change."""
+        old_in_alarm = part.is_in_alarm
+        part.is_in_alarm = part.alarm_bit or part.alarm_latched
+        # Fire vs burglary inference: if any fire zone currently has its
+        # alarm bit set, this is a fire alarm; otherwise treat as
+        # burglary. Best-effort - the status bytes don't distinguish.
         if part.is_in_alarm:
             fire_active = any(
                 z.is_alarm and is_fire_zone(self.zone_definitions.get(zn, 0))
@@ -1641,11 +1686,9 @@ class DscNeoCoordinator:
         else:
             part.is_fire_alarm = False
             part.is_burglary_alarm = False
-
-        # Fire transitions
         if part.is_in_alarm != old_in_alarm:
             self._fire_event(EVENT_PARTITION_ALARM, {
-                "partition": msg.partition,
+                "partition": part.number,
                 "active": part.is_in_alarm,
                 "kind": (
                     "fire" if part.is_fire_alarm
@@ -1653,12 +1696,33 @@ class DscNeoCoordinator:
                     else "restored"
                 ),
             })
-        if part.is_fire_pre_alert != old_fire_pre_alert:
-            self._fire_event(EVENT_FIRE_PRE_ALERT, {
-                "partition": msg.partition,
-                "active": part.is_fire_pre_alert,
-            })
-        self._send_partition_signal(part.number)
+
+    @callback
+    def _handle_zone_alarm_status(self, msg: ModuleStatusZoneAlarmStatus) -> None:
+        """ModuleStatus_Zone_Alarm_Status (0x0840): body format unverified.
+
+        Logged as a warning so a real alarm captures the payload. Upstream
+        #9 reads it as ``[count][zone]...``; that is applied to the zones'
+        alarm flags only when the body has exactly that shape. Partition
+        alarm state comes from _apply_alarm_memory / the status bit.
+        """
+        raw = bytes(getattr(msg, "raw_body", b"") or b"")
+        (_LOGGER.warning if any(raw) else _LOGGER.debug)(
+            "Zone alarm status (0x0840, unverified format): %s", raw.hex(" "),
+        )
+        max_zone = self.max_zones or 255
+        if not raw or raw[0] != len(raw) - 1 or not all(1 <= z <= max_zone for z in raw[1:]):
+            return
+        listed = set(raw[1:])
+        for zn in listed:
+            zone = self._touch_zone(zn)
+            if not zone.is_alarm:
+                zone.is_alarm = True
+                self._send_zone_signal(zn)
+        for zn, zone in list(self.zones.items()):
+            if zone.is_alarm and zn not in listed:
+                zone.is_alarm = False
+                self._send_zone_signal(zn)
 
     @callback
     def _update_labels(self, msg: NotificationLabelText) -> None:
