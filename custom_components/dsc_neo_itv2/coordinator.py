@@ -24,11 +24,11 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import (
+    CONF_USER_PIN,
     CONN_STATE_CONNECTED,
     CONN_STATE_DISCONNECTED,
     CONN_STATE_FAILED,
     CONN_STATE_HANDSHAKING,
-    CONF_USER_PIN,
     DOMAIN,
     EVENT_ARM,
     EVENT_DISARM,
