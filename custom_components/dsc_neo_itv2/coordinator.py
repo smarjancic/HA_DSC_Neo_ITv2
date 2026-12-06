@@ -104,6 +104,10 @@ from .zone_definitions import is_fire_zone
 
 _LOGGER = logging.getLogger(__name__)
 
+# Seconds to wait before re-reading zone status after a disarm, a partition
+# bypass change or a bypass write, so the panel has applied the change.
+ZONE_REFRESH_DELAY = 3.0
+
 
 @dataclass
 class ZoneState:
@@ -258,6 +262,7 @@ class DscNeoCoordinator:
         self._server: ITv2Server | None = None
         self._active_conn: ITv2Connection | None = None
         self._tasks: set[asyncio.Task] = set()
+        self._zone_refresh_task: asyncio.Task | None = None
         self._stop_event_unsub = None
         # Persistent storage for installer-mode-derived data.
         self._store: PanelConfigStore = PanelConfigStore(hass, entry_id)
@@ -381,6 +386,45 @@ class DscNeoCoordinator:
                 await conn.send_message(ConfigurationExit(
                     command_sequence=0, partition=partition,
                 ))
+        # The panel does not always push the zone's new bypass flag; read it.
+        self._schedule_zone_status_refresh("bypass write")
+
+    @callback
+    def _schedule_zone_status_refresh(self, reason: str) -> None:
+        """Re-read zone status from the panel shortly (debounced).
+
+        The panel clears zone bypasses itself when the partition disarms
+        but sends no per-zone update, so a zone stayed "bypassed" in HA
+        until the next reconnect. The partition's own bypass flag and the
+        disarm are pushed, so they trigger a fresh ModuleZoneStatus read,
+        the same request the initial-state pull makes.
+        """
+        if self._zone_refresh_task is not None and not self._zone_refresh_task.done():
+            return
+        self._zone_refresh_task = self._spawn(
+            self._async_refresh_zone_status(reason),
+            name=f"dsc_neo_zone_refresh_{self.entry_id}",
+        )
+
+    async def _async_refresh_zone_status(self, reason: str) -> None:
+        await asyncio.sleep(ZONE_REFRESH_DELAY)
+        conn = self._active_conn
+        if conn is None or not conn.is_open:
+            return
+        max_zones = self.max_zones or 128
+        _LOGGER.debug("Re-reading zone status 1..%d (%s)", max_zones, reason)
+        try:
+            await conn.send_message(
+                CommandRequestMessage(
+                    command_sequence=0,
+                    request=ModuleZoneStatus(
+                        zone_start=1, zone_count=max_zones,
+                        status_size_in_bytes=1, zone_status_bytes=b"",
+                    ),
+                ),
+            )
+        except Exception:  # pragma: no cover (best-effort)
+            _LOGGER.debug("Zone status re-read failed", exc_info=True)
 
     async def async_command_output(
         self,
@@ -1309,6 +1353,8 @@ class DscNeoCoordinator:
             self._update_system_trouble(msg); return
         if isinstance(msg, NotificationPartitionBypassStatus):
             part = self._touch_partition(msg.partition)
+            if part.is_bypassed != bool(msg.value):
+                self._schedule_zone_status_refresh("partition bypass changed")
             part.is_bypassed = bool(msg.value)
             self._send_partition_signal(part.number); return
         if isinstance(msg, NotificationPartitionAlarmMemory):
@@ -1594,6 +1640,8 @@ class DscNeoCoordinator:
         s2 = msg.partition_status[1] if len(msg.partition_status) > 1 else 0
         s3 = msg.partition_status[2] if len(msg.partition_status) > 2 else 0
         old_fire_pre_alert = part.is_fire_pre_alert
+        old_armed = part.is_armed
+        old_bypassed = part.is_bypassed
         part.raw_status1 = s1
         part.raw_status2 = s2
         part.raw_status3 = s3
@@ -1636,6 +1684,13 @@ class DscNeoCoordinator:
 
         # Status3 - fire pre-alert window (verify time before full alarm)
         part.is_fire_pre_alert = bool(s3 & 0x01)
+
+        # Disarming clears zone bypasses on the panel without a per-zone push.
+        if (old_armed and not part.is_armed) or part.is_bypassed != old_bypassed:
+            self._schedule_zone_status_refresh(
+                "disarmed" if old_armed and not part.is_armed
+                else "partition bypass changed"
+            )
 
         self._recompute_alarm(part)
         if part.is_fire_pre_alert != old_fire_pre_alert:
