@@ -1253,8 +1253,17 @@ class DscNeoCoordinator:
         except Exception:  # pragma: no cover (defensive)
             _LOGGER.exception("DSC accept loop crashed")
 
+    def _other_session_is_live(self, conn: ITv2Connection) -> bool:
+        """True if a panel session other than *conn* is up and running."""
+        active = self._active_conn
+        return active is not None and active is not conn and active.is_open
+
     async def _handle_connection(self, conn: ITv2Connection) -> None:
-        self._update_connection_state(CONN_STATE_HANDSHAKING)
+        # Anything on the network can open the port (port scan, health
+        # check). Until it completes the handshake it must not affect the
+        # state of a panel session that is already live.
+        if not self._other_session_is_live(conn):
+            self._update_connection_state(CONN_STATE_HANDSHAKING)
         try:
             async for event in conn.events():
                 self._dispatch_event(conn, event)
@@ -1265,6 +1274,13 @@ class DscNeoCoordinator:
         finally:
             if self._active_conn is conn:
                 self._active_conn = None
+                self._update_connection_state(CONN_STATE_DISCONNECTED)
+            elif (
+                self.connection_state == CONN_STATE_HANDSHAKING
+                and not self._other_session_is_live(conn)
+            ):
+                # The peer hung up before finishing the handshake. That
+                # yields no Closed/Failed event, so don't stay stuck.
                 self._update_connection_state(CONN_STATE_DISCONNECTED)
 
     @callback
@@ -1303,10 +1319,15 @@ class DscNeoCoordinator:
             )
             return
         if isinstance(event, Closed):
-            self._update_connection_state(CONN_STATE_DISCONNECTED)
+            if not self._other_session_is_live(conn):
+                self._update_connection_state(CONN_STATE_DISCONNECTED)
             return
         if isinstance(event, Failed):
             self._record_failure(event.reason)
+            if self._other_session_is_live(conn):
+                # Not the live panel session: its credentials work, so
+                # neither the state nor a reauth prompt is warranted.
+                return
             self._update_connection_state(CONN_STATE_FAILED)
             # If the failure wording matches an authentication problem
             # (decryption failure or panel-side rejection), surface a
